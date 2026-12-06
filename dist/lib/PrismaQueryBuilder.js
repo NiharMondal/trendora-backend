@@ -15,6 +15,17 @@ const customError_1 = __importDefault(require("../utils/customError.js"));
  * relations and lists are not.
  */
 const sortableFieldCache = new Map();
+/**
+ * Nullable columns per model, cached alongside the sortable ones.
+ *
+ * Postgres orders NULLs FIRST on a descending sort, so `?sortBy=averageRating:desc`
+ * ("top rated") led with every product nobody has reviewed yet. Prisma can ask
+ * for NULLs last, but only on an optional field — the `{ sort, nulls }` form is
+ * rejected for a required one — so the builder has to know which is which
+ * before it can emit it. Read from the schema for the same reason the sortable
+ * set is: a hand-maintained list goes stale the first time a column changes.
+ */
+const nullableFieldCache = new Map();
 const sortableFieldsFor = (model) => {
     const cached = sortableFieldCache.get(model);
     if (cached)
@@ -25,6 +36,19 @@ const sortableFieldsFor = (model) => {
         !field.isList)
         .map((field) => field.name));
     sortableFieldCache.set(model, fields);
+    return fields;
+};
+const nullableFieldsFor = (model) => {
+    const cached = nullableFieldCache.get(model);
+    if (cached)
+        return cached;
+    const definition = prisma_client_1.Prisma.dmmf.datamodel.models.find((candidate) => candidate.name === model);
+    const fields = new Set((definition?.fields ?? [])
+        .filter((field) => (field.kind === "scalar" || field.kind === "enum") &&
+        !field.isList &&
+        !field.isRequired)
+        .map((field) => field.name));
+    nullableFieldCache.set(model, fields);
     return fields;
 };
 /**
@@ -122,6 +146,7 @@ class PrismaQueryBuilder {
      * (`User.auth` is `Auth?`); the bare shorthand only happens to work today.
      *
      * @example search(['name', 'phone'], ['auth.email'])
+     * @example search(['vendorOrderNumber'], ['order.user.auth.email'])
      */
     search(fields, relationPaths = []) {
         const searchValue = this.getQueryParam("search");
@@ -134,11 +159,17 @@ class PrismaQueryBuilder {
         };
         const conditions = fields.map((field) => ({ [field]: match }));
         for (const path of relationPaths) {
-            const [relation, column] = path.split(".");
-            if (!relation || !column) {
-                throw new Error(`search(): relation path "${path}" must be "relation.column"`);
+            const segments = path.split(".");
+            if (segments.length < 2 || segments.some((segment) => !segment)) {
+                throw new Error(`search(): relation path "${path}" must be "relation.column" or deeper`);
             }
-            conditions.push({ [relation]: { is: { [column]: match } } });
+            // Every segment but the last is a to-ONE relation, walked with
+            // `is`; the last is the column. `order.user.auth.email` becomes
+            // { order: { is: { user: { is: { auth: { is: { email } } } } } } }.
+            // A to-many relation needs `some` instead and is not supported
+            // here — Prisma rejects `is` on a list at runtime.
+            const column = segments.pop();
+            conditions.push(segments.reduceRight((inner, relation) => ({ [relation]: { is: inner } }), { [column]: match }));
         }
         this.whereConditions.push({
             OR: conditions,
@@ -282,6 +313,13 @@ class PrismaQueryBuilder {
                 const [relation, column] = alias.split(".");
                 this.orderByCondition = {
                     [relation]: { [column]: direction },
+                };
+            }
+            else if (nullableFieldsFor(this.model).has(sortField)) {
+                // "Highest first" must not lead with the rows that have no
+                // value at all — see nullableFieldsFor.
+                this.orderByCondition = {
+                    [sortField]: { sort: direction, nulls: "last" },
                 };
             }
             else {

@@ -171,6 +171,8 @@ const summariseVendorGroup = (vendor) => ({
 const findAllFromDB = async (query) => {
     const builder = new PrismaQueryBuilder_1.default(query, { model: "Order" });
     const prismaArgs = builder
+        // Order number, or the buyer by name or email.
+        .search(["orderNumber"], ["user.name", "user.auth.email"])
         .filter()
         .paginate()
         .sort("createdAt", "desc")
@@ -214,6 +216,9 @@ const getMyOrders = async (userId, query) => {
     const builder = new PrismaQueryBuilder_1.default(query, { model: "Order" });
     const prismaArgs = builder
         .addWhere({ userId })
+        // The buyer's own orders, so the order number is the only useful key
+        // (the per-store parcels are a to-many relation `search` cannot walk).
+        .search(["orderNumber"])
         .filter()
         .paginate()
         .sort()
@@ -392,6 +397,9 @@ const getMyVendorOrders = async (actor, query) => {
     const builder = new PrismaQueryBuilder_1.default(rest, { model: "VendorOrder" });
     const prismaArgs = builder
         .withDefaultFilter(scope)
+        // The parcel's own number and tracking, its order's number, or the
+        // buyer — ANDed with `scope`, so a store only ever searches its own.
+        .search(["vendorOrderNumber", "trackingNumber"], ["order.orderNumber", "order.user.name"])
         .filter()
         .paginate()
         .sort("createdAt", "desc")
@@ -443,6 +451,16 @@ const getVendorOrderById = async (actor, vendorOrderId) => {
             statusHistory: {
                 select: statusHistorySelect,
                 orderBy: { createdAt: "asc" },
+            },
+            // Whether the money for a cancelled parcel went back. The same
+            // narrow projection the buyer gets — never the gateway payload.
+            refund: {
+                select: {
+                    id: true,
+                    amount: true,
+                    status: true,
+                    processedAt: true,
+                },
             },
             order: {
                 select: {
@@ -894,7 +912,102 @@ const getDashboardAnalytics = async (startDate, endDate) => {
         recentOrders,
     };
 };
+/**
+ * The shopper dashboard's headline numbers, for the caller's OWN purchases —
+ * a VENDOR calling this gets what they bought, never what they sold.
+ *
+ * Aggregated here rather than on the client: the alternative is paging every
+ * order down just to add up a total.
+ *
+ * `totalSpent` is money that actually moved: payments that completed, minus
+ * `Payment.refundAmount` (money that actually went back — not what is owed).
+ * An unpaid or failed payment spent nothing; a refund still FAILED is not
+ * subtracted, because the buyer has not had it yet.
+ */
+const getMySummary = async (userId) => {
+    const [orderCount, payments, parcels, openRefunds, deliveredItems, reviewed] = await Promise.all([
+        db_1.prisma.order.count({ where: { userId } }),
+        db_1.prisma.payment.aggregate({
+            where: {
+                order: { userId },
+                status: {
+                    in: [
+                        prisma_client_1.PaymentStatus.PAID,
+                        prisma_client_1.PaymentStatus.PARTIALLY_REFUNDED,
+                        prisma_client_1.PaymentStatus.REFUNDED,
+                    ],
+                },
+            },
+            _sum: { amount: true, refundAmount: true },
+        }),
+        db_1.prisma.vendorOrder.groupBy({
+            by: ["orderStatus"],
+            where: { order: { userId } },
+            _count: { _all: true },
+        }),
+        // Money still owed back: not yet sent, being sent, or failed.
+        db_1.prisma.refund.aggregate({
+            where: {
+                order: { userId },
+                status: {
+                    in: [
+                        prisma_client_1.RefundStatus.PENDING,
+                        prisma_client_1.RefundStatus.PROCESSING,
+                        prisma_client_1.RefundStatus.FAILED,
+                    ],
+                },
+            },
+            _count: { _all: true },
+            _sum: { amount: true },
+        }),
+        // Only products still on sale can be reviewed (`createIntoDB`
+        // requires `publicProductFilter`), so only those are prompted.
+        db_1.prisma.orderItem.findMany({
+            where: {
+                order: { userId },
+                vendorOrder: { orderStatus: prisma_client_1.OrderStatus.DELIVERED },
+                product: (0, vendor_1.publicProductFilter)(),
+            },
+            select: {
+                productId: true,
+                product: { select: { name: true, slug: true } },
+            },
+            distinct: ["productId"],
+        }),
+        db_1.prisma.review.findMany({
+            where: { userId, isDeleted: false },
+            select: { productId: true },
+        }),
+    ]);
+    const parcelCount = (...statuses) => parcels
+        .filter((row) => statuses.includes(row.orderStatus))
+        .reduce((sum, row) => sum + row._count._all, 0);
+    const reviewedIds = new Set(reviewed.map((row) => row.productId));
+    return {
+        totalOrders: orderCount,
+        totalSpent: (0, money_1.round2)((0, money_1.toNumber)(payments._sum.amount) - (0, money_1.toNumber)(payments._sum.refundAmount)),
+        parcels: {
+            inProgress: parcelCount(prisma_client_1.OrderStatus.PENDING, prisma_client_1.OrderStatus.PROCESSING, prisma_client_1.OrderStatus.SHIPPED),
+            delivered: parcelCount(prisma_client_1.OrderStatus.DELIVERED),
+            canceled: parcelCount(prisma_client_1.OrderStatus.CANCELED),
+        },
+        openRefunds: {
+            count: openRefunds._count._all,
+            amount: (0, money_1.round2)((0, money_1.toNumber)(openRefunds._sum.amount)),
+        },
+        awaitingReview: (() => {
+            const pending = deliveredItems.filter((row) => !reviewedIds.has(row.productId));
+            // A few, so the dashboard can link straight to each product page —
+            // that is where a product review is written.
+            return {
+                count: pending.length,
+                products: pending.slice(0, 3).map((row) => row.product),
+            };
+        })(),
+    };
+};
 exports.orderServices = {
+    getMySummary,
     createOrder,
     findAllFromDB,
     getMyOrders,

@@ -10,6 +10,12 @@ import {
 } from "@/helpers/vendor";
 import PrismaQueryBuilder from "@/lib/PrismaQueryBuilder";
 import { liveVariants, promoteImages } from "@/helpers/product";
+import {
+	facetWhere,
+	splitStorefrontQuery,
+	storefrontFilterClauses,
+	storefrontSearchClause,
+} from "@/helpers/product-filter";
 import { deleteFromCloudinary } from "@/utils/cloudinary";
 import CustomError from "@/utils/customError";
 import {
@@ -151,12 +157,24 @@ const createIntoDB = async (actor: TActor, payload: TProductCreate) => {
  * stores — see publicProductFilter for the three gates.
  */
 const findAllFromDB = async (query: Record<string, unknown>) => {
-	const builder = new PrismaQueryBuilder<Prisma.ProductWhereInput>(query, { model: "Product" });
+	// Price, size, rating and stock are not plain column comparisons, so they
+	// are translated here and stripped from what the builder sees — its
+	// `filter()` would turn `minPrice` into `where: { minPrice }` and 500.
+	const { storefront, rest } = splitStorefrontQuery(query);
+	const clauses = storefrontFilterClauses(storefront);
 
-	const prismaArgs = builder
+	const builder = new PrismaQueryBuilder<Prisma.ProductWhereInput>(rest, { model: "Product" });
+
+	builder
 		.withDefaultFilter(publicProductFilter())
 		.search(["name", "description"])
-		.filter()
+		.filter();
+
+	for (const clause of Object.values(clauses)) {
+		builder.addWhere(clause);
+	}
+
+	const prismaArgs = builder
 		.paginate()
 		.sort()
 		.include({
@@ -176,6 +194,381 @@ const findAllFromDB = async (query: Record<string, unknown>) => {
 	]);
 
 	return { meta, data: products };
+};
+
+/**
+ * How far back "best selling" looks. A lifetime ranking ossifies — the same
+ * products sit at the top forever because they had a head start — so the
+ * storefront rail reflects a rolling window instead.
+ */
+const BEST_SELLER_WINDOW_DAYS = 90;
+
+/**
+ * The storefront's best-sellers rail.
+ *
+ * Ranked by units actually sold, not by views or by rating. Two deliberate
+ * narrowings:
+ *
+ * - **Cancelled parcels do not count.** A seller could otherwise order their
+ *   own stock and cancel it to climb the rail. Only parcels that are still
+ *   live (anything but CANCELED) on an order whose payment is PAID count, so
+ *   an abandoned Stripe checkout contributes nothing either.
+ * - **The winners are re-filtered through `publicProductFilter`.** A product
+ *   that sold well and has since been unpublished, rejected, or whose store
+ *   was suspended must not reappear here — `groupBy` runs on OrderItem, which
+ *   knows nothing about visibility.
+ *
+ * Because of that second pass the result can be shorter than `limit`; it is a
+ * merchandising rail, not a paginated list, so that is acceptable and far
+ * safer than leaking a hidden listing.
+ */
+const bestSellingProducts = async (query: Record<string, unknown>) => {
+	const limit = Math.min(Number(query.limit) || 10, 50);
+	const windowDays = Number(query.days) || BEST_SELLER_WINDOW_DAYS;
+
+	const since = new Date();
+	since.setDate(since.getDate() - windowDays);
+
+	// Over-fetch: some winners will be filtered out by the visibility gates
+	// below, and asking for exactly `limit` ids would return a short rail
+	// every time one of them is hidden.
+	const ranked = await prisma.orderItem.groupBy({
+		by: ["productId"],
+		where: {
+			order: { paymentStatus: "PAID", createdAt: { gte: since } },
+			vendorOrder: { orderStatus: { not: "CANCELED" } },
+		},
+		_sum: { quantity: true },
+		orderBy: { _sum: { quantity: "desc" } },
+		take: limit * 3,
+	});
+
+	if (ranked.length === 0) return [];
+
+	const rankedIds = ranked.map((row) => row.productId);
+
+	const products = await prisma.product.findMany({
+		where: publicProductFilter({ id: { in: rankedIds } }),
+		include: {
+			images: { select: { id: true, url: true, isMain: true } },
+			variants: liveVariants,
+			category: { select: { id: true, name: true, slug: true, taxRate: true } },
+			brand: { select: { id: true, name: true } },
+			vendor: { select: vendorCardSelect },
+		},
+	});
+
+	// `findMany` returns them in its own order, so re-impose the ranking and
+	// carry the figure that produced it — the rail wants to say "120 sold".
+	const soldByProduct = new Map(
+		ranked.map((row) => [row.productId, row._sum.quantity ?? 0]),
+	);
+
+	return products
+		.map((product) => ({
+			...product,
+			unitsSold: soldByProduct.get(product.id) ?? 0,
+		}))
+		.sort((a, b) => b.unitsSold - a.unitsSold)
+		.slice(0, limit);
+};
+
+type TCategoryFacetRow = {
+	id: string;
+	name: string;
+	slug: string;
+	image: string | null;
+	parentId: string | null;
+	parent: {
+		id: string;
+		name: string;
+		slug: string;
+		image: string | null;
+	} | null;
+	_count: { products: number };
+};
+
+/**
+ * Products hang off LEAF categories, so a raw group-by never produces a row
+ * for "Footwear" — only for "Sneakers" and "Shoe". The storefront's category
+ * tiles link to the parents, so the panel has to offer them too, with a count
+ * that includes everything underneath.
+ *
+ * Summed here rather than in SQL because Prisma's filtered relation count only
+ * counts the direct relation; reaching a child's products would need a raw
+ * query for a list that is small by construction — the taxonomy is
+ * admin-owned, not user-generated.
+ */
+const rollUpCategoryFacets = (rows: TCategoryFacetRow[]) => {
+	const facets = new Map<
+		string,
+		{
+			id: string;
+			name: string;
+			slug: string;
+			image: string | null;
+			parentId: string | null;
+			count: number;
+		}
+	>();
+
+	for (const row of rows) {
+		facets.set(row.id, {
+			id: row.id,
+			name: row.name,
+			slug: row.slug,
+			image: row.image,
+			parentId: row.parentId,
+			count: row._count.products,
+		});
+	}
+
+	for (const row of rows) {
+		if (!row.parent) continue;
+
+		const existing = facets.get(row.parent.id);
+
+		if (existing) {
+			// The parent sells directly too; its own products are already
+			// counted, so only add the child's.
+			existing.count += row._count.products;
+			continue;
+		}
+
+		facets.set(row.parent.id, {
+			id: row.parent.id,
+			name: row.parent.name,
+			slug: row.parent.slug,
+			image: row.parent.image,
+			parentId: null,
+			count: row._count.products,
+		});
+	}
+
+	// Each parent immediately followed by its own children, so the panel can
+	// indent them without a second pass.
+	const all = [...facets.values()];
+	const nameOf = (id: string | null) =>
+		(id && facets.get(id)?.name) || "";
+
+	return all.sort((a, b) => {
+		const rootA = a.parentId ? nameOf(a.parentId) : a.name;
+		const rootB = b.parentId ? nameOf(b.parentId) : b.name;
+
+		return (
+			rootA.localeCompare(rootB) ||
+			Number(Boolean(a.parentId)) - Number(Boolean(b.parentId)) ||
+			a.name.localeCompare(b.name)
+		);
+	});
+};
+
+/** Ratings the panel offers, as "n stars & up". */
+const RATING_BUCKETS = [4, 3, 2] as const;
+
+/**
+ * The filter panel's options, derived from the live catalogue rather than
+ * hardcoded on the client.
+ *
+ * Why the server owns this: sellers list whatever they like, so the set of
+ * brands, categories, sizes and price points that exist is a property of the
+ * data, not of the frontend. A client-side list goes stale the moment a vendor
+ * adds the first product in a new category, and it cannot know the counts.
+ *
+ * Every option returned is reachable — it comes from products that pass the
+ * same three visibility gates as `GET /products` — so the panel can never
+ * offer a filter that returns an empty page. Counts are disjunctive (see
+ * `facetWhere`): the number beside a brand is what the shopper would get if
+ * they ticked it, with their other choices still applied.
+ *
+ * Takes the same query params as `GET /products`, so the frontend passes its
+ * current filter state straight through and the counts narrow as it changes.
+ */
+const findFilterFacets = async (query: Record<string, unknown>) => {
+	const { storefront, rest } = splitStorefrontQuery(query);
+	const clauses = storefrontFilterClauses(storefront);
+	const search = storefrontSearchClause(rest.search);
+
+	// Search is part of the base rather than a dimension of its own: a facet
+	// is an option within the current result set, and the search term defines
+	// that set. It is never dropped from a count.
+	const base: Prisma.ProductWhereInput = {
+		AND: [publicProductFilter(), ...(search ? [search] : [])],
+	};
+
+	const categoryWhere = facetWhere(base, clauses, "category");
+	const brandWhere = facetWhere(base, clauses, "brand");
+	const vendorWhere = facetWhere(base, clauses, "vendor");
+	const genderWhere = facetWhere(base, clauses, "gender");
+	const sizeWhere = facetWhere(base, clauses, "size");
+	const priceWhere = facetWhere(base, clauses, "price");
+	const ratingWhere = facetWhere(base, clauses, "rating");
+	const currentWhere = facetWhere(base, clauses);
+
+	const [
+		categories,
+		brands,
+		vendors,
+		genderGroups,
+		sizeRows,
+		priceRange,
+		ratingCounts,
+		totalProducts,
+	] = await Promise.all([
+		prisma.category.findMany({
+			where: { isDeleted: false, products: { some: categoryWhere } },
+			select: {
+				id: true,
+				name: true,
+				slug: true,
+				image: true,
+				parentId: true,
+				parent: {
+					select: { id: true, name: true, slug: true, image: true },
+				},
+				_count: { select: { products: { where: categoryWhere } } },
+			},
+			orderBy: { name: "asc" },
+		}),
+
+		prisma.brand.findMany({
+			where: { isDeleted: false, products: { some: brandWhere } },
+			select: {
+				id: true,
+				name: true,
+				logo: true,
+				_count: { select: { products: { where: brandWhere } } },
+			},
+			orderBy: { name: "asc" },
+		}),
+
+		prisma.vendor.findMany({
+			where: { products: { some: vendorWhere } },
+			select: {
+				id: true,
+				storeName: true,
+				slug: true,
+				logo: true,
+				_count: { select: { products: { where: vendorWhere } } },
+			},
+			orderBy: { storeName: "asc" },
+		}),
+
+		prisma.product.groupBy({
+			by: ["gender"],
+			where: genderWhere,
+			_count: { _all: true },
+		}),
+
+		// Size lives on the variant, and a product usually has several
+		// variants in the same size (one per colour). `distinct` on the pair
+		// is what makes the number below a count of PRODUCTS rather than of
+		// variants — otherwise a three-colour shirt counts as three.
+		prisma.productVariant.findMany({
+			where: {
+				isDeleted: false,
+				sizeId: { not: null },
+				product: sizeWhere,
+			},
+			select: {
+				productId: true,
+				size: {
+					select: {
+						id: true,
+						name: true,
+						sizeGroup: { select: { id: true, name: true } },
+					},
+				},
+			},
+			distinct: ["sizeId", "productId"],
+		}),
+
+		prisma.product.aggregate({
+			where: priceWhere,
+			_min: { basePrice: true, discountPrice: true },
+			_max: { basePrice: true },
+		}),
+
+		Promise.all(
+			RATING_BUCKETS.map((value) =>
+				prisma.product
+					.count({
+						where: {
+							AND: [ratingWhere, { averageRating: { gte: value } }],
+						},
+					})
+					.then((count) => ({ value, count })),
+			),
+		),
+
+		prisma.product.count({ where: currentWhere }),
+	]);
+
+	// One row per (size, product); fold it down to one entry per size.
+	const sizeCounts = new Map<
+		string,
+		{ id: string; name: string; sizeGroup: string | null; count: number }
+	>();
+
+	for (const row of sizeRows) {
+		if (!row.size) continue;
+		const entry = sizeCounts.get(row.size.id);
+		if (entry) {
+			entry.count += 1;
+			continue;
+		}
+		sizeCounts.set(row.size.id, {
+			id: row.size.id,
+			name: row.size.name,
+			sizeGroup: row.size.sizeGroup?.name ?? null,
+			count: 1,
+		});
+	}
+
+	// The shown price is the discounted one where there is a discount, so the
+	// floor of the range can sit below the cheapest basePrice. The ceiling
+	// cannot: a discount is always lower than the price it replaces.
+	const baseMin = priceRange._min.basePrice;
+	const discountMin = priceRange._min.discountPrice;
+	const candidates = [baseMin, discountMin]
+		.filter((value): value is Prisma.Decimal => value !== null)
+		.map((value) => Number(value));
+
+	const price = {
+		min: candidates.length ? Math.floor(Math.min(...candidates)) : 0,
+		max: priceRange._max.basePrice
+			? Math.ceil(Number(priceRange._max.basePrice))
+			: 0,
+	};
+
+	return {
+		totalProducts,
+		price,
+		categories: rollUpCategoryFacets(categories),
+		brands: brands.map(({ _count, ...brand }) => ({
+			...brand,
+			count: _count.products,
+		})),
+		stores: vendors.map(({ _count, ...vendor }) => ({
+			...vendor,
+			count: _count.products,
+		})),
+		genders: genderGroups
+			.map((group) => ({
+				value: group.gender,
+				count: group._count._all,
+			}))
+			.sort((a, b) => b.count - a.count),
+		// Grouped first, then natural order inside the group, so the panel can
+		// render "Clothing: S M L XL" and "Footwear: 8 9 10" as written rather
+		// than interleaving 2XL with shoe size 8.
+		sizes: [...sizeCounts.values()].sort(
+			(a, b) =>
+				(a.sizeGroup ?? "").localeCompare(b.sizeGroup ?? "") ||
+				a.name.localeCompare(b.name, undefined, { numeric: true }),
+		),
+		ratings: ratingCounts.filter((bucket) => bucket.count > 0),
+	};
 };
 
 /**
@@ -749,6 +1142,7 @@ const findByVendorSlug = async (
 export const productServices = {
 	createIntoDB,
 	findAllFromDB,
+	findFilterFacets,
 	findById,
 	findBySlug,
 	updateData,
@@ -764,6 +1158,7 @@ export const productServices = {
 	rejectProduct,
 	//
 	newArrivalProducts,
+	bestSellingProducts,
 	relatedProducts,
 	findByVendorSlug,
 };

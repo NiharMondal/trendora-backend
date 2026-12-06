@@ -35,6 +35,13 @@ uses `FE-nn` and the same `XR-nn` numbers.
 | BE-04 | `POST /cloudinary/delete-temp` is unauthenticated | P2 | S | security |
 | BE-41 | A failed temp promotion leaves a live image publicly deletable | P1 | M | media |
 | BE-42 | The unsigned Cloudinary preset is an open upload endpoint | P1 | M | media |
+| ~~BE-43~~ | ~~Slide writes: no photo `publicId`, no temp promotion, unvalidated `PATCH`~~ | ✅ **FIXED** 2026-09-24 | — | content |
+| ~~BE-44~~ | ~~Orders, payouts and refunds ignore `?search=`~~ | ✅ **FIXED** 2026-09-24 | — | query |
+| ~~BE-45~~ | ~~Disabled users can never be listed, so never restored~~ | ✅ **FIXED** 2026-09-24 | — | users |
+| ~~BE-46~~ | ~~A vendor cannot list refunds on their own purchases~~ | ✅ **FIXED** 2026-09-24 | — | refunds |
+| BE-47 | Hard-deleting an order leaves the store rating stale | P2 | S | reviews |
+| ~~BE-48~~ | ~~Product reviews are not gated on purchase, and not one per buyer~~ | ✅ **FIXED** 2026-09-24 | — | reviews |
+| ~~BE-49~~ | ~~No buyer-side summary: lifetime spend needs every order paged down~~ | ✅ **FIXED** 2026-09-24 | — | orders |
 | ~~BE-05~~ | ~~No rate limiting, helmet, body cap or request logging~~ | ✅ **FIXED** 2026-09-22 | — | security |
 | BE-06 | `globalErrorHandler` returns the thrown object to the client | P0 | S | security |
 | ~~BE-07~~ | ~~`authGuard` trusts the role in the JWT, not the DB~~ | ✅ **FIXED** 2026-09-22 | — | security |
@@ -776,9 +783,243 @@ deliberately **disagrees with `createdAt`** and one deactivated:
   returns 401; and `/admin/all` is not swallowed by `/:id`.
 - Slides restored to their seeded order afterwards.
 
-**Related:** there is still no admin screen to manage slides (**FE-14**) — the API it needs now
-exists, including the create/update/delete routes that were already there and the listing that was
-missing.
+**Related:** the admin screen now exists (frontend **FE-14**). Building it exposed three more
+problems in the write routes. They are fixed as **BE-43**, below.
+
+---
+
+### ~~BE-43~~ · Slide writes: no photo `publicId`, no temp promotion, unvalidated `PATCH`
+**✅ FIXED 2026-09-24 · content** (branch `BE-slides-admin`)
+
+**Was:**
+
+- `Slide` stored only `photoUrl`, with no publicId column, and `createIntoDB` wrote the body
+  straight to Prisma. An admin upload lands in `trendora/temp/slides/`, so it would have been saved
+  **still in `temp/`**. That is a live storefront banner whose publicId is readable from the
+  `<img src>`, and anyone can delete it through the unauthenticated `/cloudinary/delete-temp`. It
+  is the BE-41 hazard, on the most visible image on the site. A replaced image was also never
+  destroyed.
+- `PATCH /slides/:id` had **no `validateRequest`**, and the service passed `req.body` into
+  `prisma.slide.update`. So `isDeleted`, `id` and `createdAt` were all settable. It is the hole
+  BE-21 closed on Brand and the category module closed on Category.
+- `POST` could not set `sortOrder` or `isActive`. The title's max-length message read "at least 30
+  characters".
+
+**Now:**
+
+- **Migration `20260924120000_add_slide_photo_public_id`** adds a nullable
+  `Slide.photoPublicId`. Null means an image hosted outside Cloudinary, such as the seeded Unsplash
+  banners.
+- **Writes take `photo: { url, publicId }` instead of `photoUrl`.** This is a contract change on
+  write only. Reads still return `photoUrl`, plus the new `photoPublicId`, so the storefront hero
+  is unaffected. The only frontend caller is the new admin screen.
+- **`resolvePhotoColumns`** in `slide.service.ts` mirrors the category service's
+  `resolveImageColumns`. A publicId containing `/temp/` is promoted with `moveFromTemp`. An empty
+  publicId stores the URL with a null publicId. A replaced Cloudinary asset is destroyed. A failed
+  promotion throws **before** the row is written, so a temp publicId is never persisted.
+- **`slideSchema` / `slideUpdateSchema`** (`.partial()`, strips unknown keys):
+  - `title` 5–30 characters, with the message fixed;
+  - `subtitle` 20–120;
+  - `photo.url` must be a URL;
+  - `url` must be a `/path` or an `http(s)` URL, so `javascript:` is rejected;
+  - optional `sortOrder` (an integer ≥ 0) and `isActive`.
+- `PATCH` is validated.
+
+**Verified live** against the dev database, as the seeded admin:
+
+| Check | Result |
+| --- | --- |
+| create with an external image | `photoPublicId: null` |
+| inactive slide | absent from `GET /slides`, present in `/slides/admin/all` |
+| smuggled `isDeleted: true` on `PATCH` | stripped: the response has `isDeleted: false` alongside the real `isActive` / `sortOrder` change |
+| `url: "javascript:alert(1)"` | 400 with the field message |
+| `PATCH` without a token | 401 |
+
+The probe rows were hard-deleted afterwards.
+
+**Not verified live:** the `temp/` promotion and the replaced-asset cleanup. The sandbox that ran
+the checks could not reach Cloudinary. The code path is the category service's, which is exercised,
+but upload a slide from `/admin/add-slide` once and confirm the stored `photoPublicId` has no
+`/temp/`.
+
+**Still open:** `title` is `@unique` and delete is a soft delete, so re-creating a slide with a
+deleted slide's title fails on the constraint. A deleted slide's Cloudinary asset is also not
+destroyed.
+
+
+---
+
+### ~~BE-44~~ · Orders, payouts and refunds ignore `?search=`
+**✅ FIXED 2026-09-24 · query** (branch `BE-list-search`; frontend half: **FE-15**)
+
+**Was:** none of the six list reads in `order.service.ts`, `payout.service.ts` and
+`refund.service.ts` called `.search()`. `search` is a reserved key, so `?search=` was accepted,
+ignored, and the full list came back with no error. The frontend renders a search box on six of
+these lists.
+
+**Now:**
+
+| Endpoint | Searches |
+| --- | --- |
+| `GET /orders` (ADMIN) | `orderNumber`; the buyer's `user.name` and `user.auth.email` |
+| `GET /orders/my-orders` | `orderNumber`. Parcels are a to-many relation, which `search()` cannot walk. |
+| `GET /orders/vendor/my-orders` | `vendorOrderNumber`, `trackingNumber`; `order.orderNumber`, `order.user.name` |
+| `GET /payouts/me` | `reference`, `method`, `notes` |
+| `GET /payouts/admin/all` | those three, plus `vendor.storeName` |
+| `GET /refunds/admin/all` | `gatewayRefundId` (the `re_…` support is quoted), `reason`, `failureReason`; `order.orderNumber`, `vendorOrder.vendorOrderNumber` |
+| `GET /refunds/me` | `reason`; the order and parcel numbers |
+
+To support `user.auth.email`, `PrismaQueryBuilder.search()` relation paths now nest to any depth,
+with every segment but the last walked with `is`. Existing one-level paths build exactly the same
+`where` as before.
+
+**Verified live.** One temporary cash-on-delivery order was placed as `customer@` against
+vendor1's store. 17 of 17 checks passed:
+
+- Admin finds it by order-number tail, by buyer name and by buyer email.
+- The buyer finds it by number. A no-match term returns 0 on every endpoint.
+- vendor1 finds it by order number, parcel number and buyer name.
+- **Scope held: vendor2 searching the same order number or buyer returns 0, and so does
+  vendor2's own my-orders.**
+- All four payout and refund searches return 200 as valid queries. There were no payout or refund
+  rows to match against, so their *matching* is not exercised.
+
+Afterwards the parcel was cancelled and the variant's stock was confirmed back at 35, its
+value before the order. The order and
+its inline address were hard-deleted. The dev database has zero orders again, as before.
+
+
+---
+
+### ~~BE-45~~ · Disabled users can never be listed, so never restored
+**✅ FIXED 2026-09-24 · users** (branch `BE-user-admin-list`; frontend half: **FE-16**)
+
+**Was:** `getAllFromDB` in `user.service.ts` applied `withDefaultFilter({ isDeleted: false })`.
+`PrismaQueryBuilder` **ANDs the default filter with every other condition** and never replaces it,
+so `?isDeleted=true` built `isDeleted = false AND isDeleted = true`. It returned an empty page,
+not an error. `PATCH /users/:id/restore` (BE-34) existed, but an admin had no way to find the
+account to restore. `GET /users/:id` does return disabled users, but only if you already hold the
+id.
+
+**Now:** `isDeleted` is lifted out of the query before the builder sees it, and it *chooses* the
+default: `withDefaultFilter({ isDeleted: isDeleted === "true" })`. When absent, the list is
+active-only, byte-identical to before. `true` lists disabled accounts, and search, sort and
+pagination still apply. Any other value is a 400: "isDeleted must be true or false".
+
+**The general trap:** a `withDefaultFilter` on a column is a floor a caller can never lower. To
+let a caller choose a value, pull the param out and pass it to `withDefaultFilter`, as here.
+Leaving it to `.filter()` only ever narrows.
+
+**Verified live:** see FE-16. 14 of 14 checks passed, including the disabled list, search within
+it, restore, and the 400.
+
+
+---
+
+### ~~BE-46~~ · A vendor cannot list refunds on their own purchases
+**✅ FIXED 2026-09-24 · refunds** (branch `BE-refunds-buyer-scope`; frontend half: **FE-18**)
+
+**Was:** `findMine` in `refund.service.ts` picked its scope from the role alone. A VENDOR got
+`vendorOrder.vendorId = <their store>`, the refunds on parcels they sold. Everyone else got
+`order.userId = <them>`. **A VENDOR is still a shopper**, so a seller whose own purchase was
+refunded had no endpoint that listed it.
+
+**Now:** `GET /refunds/me` takes **`?as=buyer|seller`**, which is pulled out of the query before
+the builder so it never becomes a column filter.
+
+| Caller | no `as` | `as=buyer` | `as=seller` |
+| --- | --- | --- | --- |
+| VENDOR | seller view (**unchanged**) | refunds on orders they placed | seller view |
+| CUSTOMER / ADMIN | buyer view (unchanged) | buyer view | **403** "Only a seller can list refunds on their parcels" |
+
+Any other value is a 400. The default is untouched for every role, so no existing caller changes.
+The shopper dashboard sends `as=buyer` explicitly.
+
+**Verified live:** see FE-18. 13 of 13 checks passed, including cross-store isolation in both
+directions. The probe order, refund and address were deleted afterwards.
+
+
+---
+
+### BE-47 · Hard-deleting an order leaves the store rating stale
+**P2 · S · reviews** (found while building frontend FE-19)
+
+**Now:** `Vendor.averageRating` and `totalReviews` are a cached aggregate, recomputed only by
+`recomputeVendorRating` in `vendor-review.service.ts` on create, update and delete. But
+`VendorReview.vendorOrder` is **`onDelete: Cascade`**, so deleting an `Order` (which cascades to
+`VendorOrder`) deletes its reviews **at the database level**, and nothing recomputes the aggregate.
+
+**Seen in the dev database (2026-09-24):** Urban Threads has `averageRating: 5, totalReviews: 1`
+and **zero** `VendorReview` rows, soft-deleted or otherwise. The storefront and the seller's
+Reviews screen both show "5.0 · 1 review" over an empty list. The likeliest cause is an earlier
+hand cleanup of temporary test orders.
+
+**Fix:**
+
+- For the dev data: `UPDATE "Vendor" SET "averageRating" = NULL, "totalReviews" = 0 WHERE slug =
+  'urban-threads';`.
+- Structurally: nothing in the app hard-deletes orders, so the exposure is manual cleanup. Either
+  make `VendorReview.vendorOrder` `onDelete: Restrict` (a cleanup must then delete reviews through
+  the service), or add a small `pnpm ratings:recompute` script that rebuilds every vendor's
+  aggregate from its live rows.
+
+
+---
+
+### ~~BE-48~~ · Product reviews are not gated on purchase, and not one per buyer
+**✅ FIXED 2026-09-24 · reviews** (branch `BE-review-purchase-gate`; frontend half: **FE-21**)
+
+**Was:** `createIntoDB` in `review.service.ts` checked only that the product was public. Any
+signed-in account could review any product, **any number of times**, and every review fed
+`recomputeProductRating`. Store reviews (`VendorReview`) were already tied to a delivered vendor
+order, so product reviews were the odd one out.
+
+**Now:** `getEligibility(userId, productId)` is **the one rule**, used by create and by the new
+**`GET /reviews/eligibility/:productId`** (any signed-in role, declared above `/:id`):
+
+| Condition | Result on create |
+| --- | --- |
+| an active (non-deleted) review by this user for this product exists | **409** "You have already reviewed this product — edit your review instead". Eligibility returns `ALREADY_REVIEWED` plus `reviewId`. |
+| an `OrderItem` for the product, in an order of this user, whose `VendorOrder.orderStatus` is **DELIVERED** | allowed |
+| a non-cancelled parcel with it, not yet delivered | **403** "…once your order has been delivered" (`NOT_DELIVERED`) |
+| otherwise | **403** "Only buyers who have received this product can review it" (`NOT_PURCHASED`) |
+
+- The rule is the same for every role. An ADMIN does not get to write reviews either.
+- The one-per-product rule is enforced in the service, not by a unique index. `Review` is
+  soft-deleted, so a plain `@@unique([userId, productId])` would stop a buyer re-reviewing after
+  deleting their review. Two simultaneous first reviews could therefore both land. That is
+  accepted at this scale.
+- Reviews written before the gate are kept, and nothing flags them as unverified.
+
+XR-04 was fixed in the same pass: see the XR-04 section.
+
+**Verified live:** 15 of 15 checks passed across a temporary order's full lifecycle. See frontend
+FE-21. The probe order, review and address were deleted afterwards, and `ProductVariant.stock`
+and `Product.stockQuantity` were confirmed at their starting values.
+
+
+---
+
+### ~~BE-49~~ · No buyer-side summary
+**✅ FIXED 2026-09-24 · orders** (branch `BE-buyer-summary`; frontend half: **FE-22**)
+
+**Was:** the seller and the admin each had a dashboard aggregate (`/vendors/me/dashboard`,
+`/orders/analytics`), but a shopper had none. Showing a buyer their lifetime spend meant the
+client paging down every order and adding them up.
+
+**Now:** **`GET /orders/my-summary`** (any signed-in role, **scoped to the caller as a buyer**)
+returns, from six parallel queries:
+
+| Field | Meaning |
+| --- | --- |
+| `totalOrders` | orders placed |
+| `totalSpent` | `sum(Payment.amount)` over PAID / PARTIALLY_REFUNDED / REFUNDED, **minus `sum(Payment.refundAmount)`**. That is money that actually moved: an unpaid order spent nothing, and a refund still FAILED is not subtracted, because the buyer has not had it. |
+| `parcels` | `{ inProgress, delivered, canceled }`, grouped by `VendorOrder.orderStatus` |
+| `openRefunds` | `{ count, amount }` of refunds PENDING, PROCESSING or FAILED, meaning money still owed back |
+| `awaitingReview` | `{ count, products: [{ name, slug }] }`: delivered products **still on sale** (`publicProductFilter`, because `POST /reviews` requires it) that the buyer has not reviewed. The first three are returned, so the dashboard can link to each product page. |
+
+A VENDOR calling it gets their purchases, never their sales. Verified live: see FE-22 (8 of 8,
+including the seller's own summary staying at 0).
 
 ---
 
@@ -1686,7 +1927,7 @@ change here is always two commits on two branches._
 | `src/config/env-config.ts:32` (code fallback) | **0.08** |
 | `.env.example:40` and the live `.env` | **0.05** |
 | `frontend/.env.local` (`NEXT_PUBLIC_TAX_RATE`) | **0.05** |
-| `frontend/src/features/cart/utils/calculate-order-total.ts:26` (code fallback) | **0** |
+| ~~`frontend/src/features/cart/utils/calculate-order-total.ts:26` (code fallback)~~ | ~~**0**~~ — **no fallback since frontend FE-30**: the value is required, and a build without it fails |
 
 The running pair agrees at 0.05, so checkout is correct today. But a deploy that forgets the
 variable charges **8% server-side while the cart displays 0%** — the buyer is billed more than
@@ -1717,7 +1958,7 @@ always arrive nested) **— plus, as of BE-26, the `POST`/`PATCH`/`DELETE` now s
 Those are worth wiring up rather than noting: the product form currently edits imagery through
 `PATCH /products/:id`, which deletes any image whose `id` it fails to round-trip and destroys the
 Cloudinary asset with it**; `GET /wishlists/:id`; `PATCH`/`DELETE /vendor-reviews/:id`;
-`GET /vendor-reviews/my-reviews`; `GET /address` (admin list); the whole slide write CRUD;
+`GET /vendor-reviews/my-reviews`; `GET /address` (admin list);
 `GET /payouts/:id`; `GET /refunds/:id`. Each is a screen the frontend planned and did not build —
 see FE-14 and the frontend's unused-hook list. The Stripe webhook routes are correctly excluded
 from this count.
@@ -1737,21 +1978,29 @@ brand logo until that form grows an upload control.
 
 ---
 
-### XR-04 · A rating-only review always 400s
-**P1 · S · contract**
+### ~~XR-04~~ · A rating-only review always 400s
+**✅ FIXED 2026-09-24 on both sides · contract** (with FE-21 / BE-48)
 
-`src/modules/review/review.validation.ts:5-10` declares
-`comment: z.string().min(5).max(400).trim().optional()`. The frontend initialises
-`comment: ""` (`frontend/.../write-review.tsx:23`) and submits the form values verbatim at `:33`.
-An empty string is *present*, so `.optional()` does not apply and `.min(5)` fires.
+**Was:** the form initialised `comment: ""` and submitted it verbatim. The backend's
+`comment: z.string().min(5)…optional()` treats an empty string as *present*, so `.optional()` did
+not apply and every rating-only review got a 400 reading "Min length is 2", which did not even
+match the rule. The frontend's catch read `error.data.message` without optional chaining, so a
+network failure threw inside the catch.
 
-Every buyer who rates a product without writing a comment gets a 400 whose message is
-**"Min length is 2"** — a stale string that does not even match the rule. The update schema has
-the same shape with `min(2)` (`:21`).
+**Now, both halves:**
 
-**Fix here:** preprocess empty-to-undefined (`z.preprocess(v => v === "" ? undefined : v, …)`) and
-correct the message. **Fix there:** strip an empty `comment` before submitting. Either alone
-closes it; doing both is cheap.
+- **Backend:** `review.validation.ts` has one shared `optionalComment`, used by create *and*
+  update. It preprocesses a blank string to `undefined`, and the rule is 2–400 characters with
+  messages that say so.
+- **Frontend:** `write-review.tsx` drops an empty comment before sending, reports errors through
+  `getApiErrorMessage`, and resets the form on success. `review-form.schema.ts` checks the same
+  2–400 rule client-side.
+
+Verified live: a rating-only review with `comment: ""` returns 201 with `comment` stored as `null`,
+and a one-character comment is a 400 with "A comment should be at least 2 characters".
+
+**Side effect on edit:** a blank comment in `PATCH /reviews/:id` now means "leave it unchanged". A
+comment cannot be removed by clearing it. It needs an explicit `null` if that is ever wanted.
 
 ---
 
@@ -1833,8 +2082,8 @@ that would become a bogus column filter.** Two caveats:
 
 ---
 
-### XR-09 · Enum drift
-**P2 · S · contract**
+### ~~XR-09~~ · Enum drift
+**✅ FIXED 2026-09-24 on both sides · contract**
 
 `prisma/schema.prisma:667-748` and `src/helpers/enum.ts:10-66` **agree on all nine mirrored
 enums**. The gaps are at the edges:
@@ -1843,13 +2092,10 @@ enums**. The gaps are at the edges:
   `EMAIL`~~ — **fixed (BE-25)**: `AuthProviderEnum` is the tenth mirror, and `/auth/oauth-login`
   now takes an explicit subset of it (`GOOGLE` only). Dropping `EMAIL` there was correct and is
   now commented as such.
-- The frontend has **two copies of `PaymentStatus`**, and one of them —
-  `frontend/src/features/orders/utils/payment-status.ts:3-8` — is **missing
-  `PARTIALLY_REFUNDED`**, so a partially-refunded order renders with *Pending* styling. *(Frontend
-  fix.)*
-- The frontend carries three phantom types with no counterpart here: `TUserStatus`,
-  `TCouponStatus`, and a pre-marketplace `TProductStatus` of `ACTIVE | INACTIVE | OUT_OF_STOCK`.
-  *(Frontend fix.)*
+- ~~The frontend's extra `PaymentStatus` copy missing `PARTIALLY_REFUNDED`, and its three phantom
+  status types~~ — **fixed on the frontend (FE-28, 2026-09-24)**. Every status union there is now
+  defined once, in `frontend/src/shared/types/status.types.ts`. A script check confirmed all six
+  match their Prisma enums exactly, so **the whole XR-09 item is closed on both sides**.
 - `EnumUserRole.SUPER_ADMIN` exists only on the frontend — deliberate; see "Verified NOT a gap".
 
 ---
@@ -1861,8 +2107,9 @@ enums**. The gaps are at the edges:
 (`env-config.ts:12`) and used only for Stripe redirect URLs (`src/helpers/stripe.ts:83-84`). The
 backend therefore **cannot be deployed without editing source**.
 
-Symmetrically, the frontend has **no `.env.example`** — only a gitignored `.env.local` — so none
-of its six required variables are documented anywhere but `CLAUDE.md`.
+~~Symmetrically, the frontend has no `.env.example`~~ — **added 2026-09-24 (frontend FE-29)**,
+with all ten variables. The frontend also validates them now (FE-30). The hardcoded CORS origin
+above is still open.
 
 **Fix:** Read the origin from `envConfig.front_end_url` (accept a comma-separated list). Add
 `frontend/.env.example`.
@@ -1880,8 +2127,8 @@ of its six required variables are documented anywhere but `CLAUDE.md`.
 | `POST /auth/reset-password` | ✅ redeems the token and sets the new password |
 | Email delivery | ✅ `src/utils/sendEmail.ts` + `passwordResetEmail` template |
 | Token storage | ✅ `PasswordResetToken`, SHA-256 hashed, TTL + single-use + supersede |
-| Forgot-password form (frontend) | ❌ still `console.log(data)` — never calls the API (FE-04) |
-| `/reset-password` page (frontend) | ❌ does not exist |
+| Forgot-password form (frontend) | ✅ wired (frontend FE-04) |
+| `/reset-password` page (frontend) | ✅ built (frontend FE-04) |
 
 **The contract the frontend must meet:**
 

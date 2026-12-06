@@ -129,14 +129,19 @@ Keep DB/business logic in services, not controllers.
 
   Reserved query params: `search`, `page`, `limit`, `sortBy`/`sort`, `orderBy`/`order`. Any other query key becomes a filter (comma-separated → `in`, `true`/`false` → boolean, numeric strings → number). Sort format is `?sortBy=field:asc`.
 
+  **A descending sort on a NULLABLE column puts NULLs last.** Postgres leads with them by default,
+  so `?sortBy=averageRating:desc` ("top rated") opened with every product nobody has reviewed.
+  Prisma's `{ sort, nulls }` form is only valid on an optional field, so the builder reads
+  nullability from `Prisma.dmmf` (`nullableFieldsFor`) and emits it only where it applies.
+
   **`model` is required.** `sortBy` comes from the query string and is written straight into
   Prisma's `orderBy`, so the builder needs to know the model to validate it — and it cannot infer
   one, because the generic is erased at runtime. It reads the model's scalar and enum fields from
   `Prisma.dmmf` (derived, so it never goes stale as columns are added) and **400s on anything
   else**, naming the valid fields. Pass `allowedFields` only to narrow further than the schema.
 
-  **Reaching one level into a to-one relation** — for a model whose API shape is flatter than its
-  schema, like `User`/`Auth`:
+  **Reaching into to-one relations** — for a model whose API shape is flatter than its schema, like
+  `User`/`Auth`:
 
   ```ts
   new PrismaQueryBuilder<Prisma.UserWhereInput>(query, {
@@ -146,7 +151,17 @@ Keep DB/business logic in services, not controllers.
   ```
 
   Both take `"relation.column"` and expand to `{ auth: { is: { email: … } } }` /
-  `orderBy: { auth: { email: "asc" } }`. `relationPaths` is a **second parameter** to `search()`
+  `orderBy: { auth: { email: "asc" } }`. **`search()` paths may go deeper** — every segment but the
+  last is walked with `is` — so `.search(["orderNumber"], ["user.name", "user.auth.email"])` finds
+  an order by its buyer's email. Every segment must be a **to-one** relation: a to-many needs
+  `some`, which `search()` does not emit, and Prisma rejects `is` on a list at runtime.
+  (`sortAliases` stays one level.)
+
+  **Every list endpoint that the frontend gives a search box must call `.search()`.** The builder
+  treats `search` as a reserved key, so an endpoint without `.search()` accepts `?search=`, ignores
+  it and returns the full list with no error. That was BE-44: orders, payouts and refunds, with
+  six live search boxes. Scoped lists are safe to search: `build()` ANDs every condition, including
+  the `withDefaultFilter` / `addWhere` scope, so a search can never widen a vendor's or buyer's view. `relationPaths` is a **second parameter** to `search()`
   so the first keeps its `keyof TWhereInput` typing. `sortAliases` are declared in code, never
   read from the query string — they widen what is *sortable*, not what a caller can *inject*.
 
@@ -229,6 +244,21 @@ caller is always an active admin who is not the target.
 a banned session cannot renew itself. Disabling a seller **suspends their store
 in the same transaction** (otherwise their catalogue stays sellable); restoring
 the account does not lift the suspension — `PATCH /vendors/:id/reinstate` does.
+`GET /orders/my-summary` is the shopper dashboard's aggregate (BE-49), always the caller's own
+*purchases*. `totalSpent` is completed payments minus `Payment.refundAmount`, so keep it in step
+if payment or refund states change.
+
+**Product reviews require a delivered purchase and are one per buyer per product** (BE-48).
+`getEligibility` in `review.service.ts` is the single rule, used by `POST /reviews` and
+`GET /reviews/eligibility/:productId`. Change it there, not in one caller.
+
+`GET /refunds/me` is two lists for a VENDOR: `?as=seller` (the default for a vendor) is refunds
+on parcels they sold, and `?as=buyer` is refunds on orders they placed (BE-46). Any shopper-facing
+screen must send `as=buyer`, or a seller sees their buyers' refunds instead of their own.
+
+Disabled accounts are listed with `GET /users?isDeleted=true` (BE-45). The param replaces the
+list's `isDeleted: false` default rather than being ANDed onto it, which is the only way a
+`withDefaultFilter` value can be changed by a caller.
 
 **A VENDOR is still a shopper.** Every buyer-facing route therefore guards with
 all three roles (`authGuard(Role.CUSTOMER, Role.VENDOR, Role.ADMIN)`), not just
@@ -283,6 +313,85 @@ accepted from the request body.
 `Product.name` is unique **per vendor** (`@@unique([vendorId, name])`) — two
 stores may both sell "Nike Air Max 90". `slug` stays globally unique and
 `generateUniqueProductSlug` appends the store slug on collision.
+
+### Storefront filtering is a pair of endpoints, not one
+
+`GET /products` (which rows) and `GET /products/filters` (which options the shopper is offered, and
+how many rows each would leave) must agree, so both translate the query string through the single
+**`src/helpers/product-filter.ts`**. If they ever diverge the panel offers a filter that returns an
+empty page.
+
+`STOREFRONT_FILTER_KEYS` is that shared vocabulary — `categoryId`, `brandId`, `vendorId`, `gender`,
+`sizeId` (all comma-separated → `IN`), plus `minPrice`, `maxPrice`, `minRating`, `inStock`. It is
+mirrored on the frontend as `PRODUCT_FILTER_KEYS` in
+`features/products/hooks/use-product-filters.ts`; the two lists must stay in step.
+
+**These keys are stripped from the query before `PrismaQueryBuilder.filter()` sees it.** That
+method turns any unrecognised key into a literal `where` clause on a column of the same name, so
+leaving `minPrice` in produces `where: { minPrice: 50 }` — a 500, not a 400. `splitStorefrontQuery`
+is what removes them.
+
+Four of the translations are not column comparisons:
+
+- **Price matches what the shopper is SHOWN** — `discountPrice` where there is one, `basePrice`
+  otherwise, as an `OR` of the two cases. Filtering `basePrice` alone hides a 200 shirt discounted
+  to 40 from the "under 50" bucket it visibly belongs in. (Sorting still uses `basePrice`: Prisma
+  cannot order by a coalesced expression without a generated column.)
+- **Size lives on the variant**, so `sizeId` becomes `variants: { some: { isDeleted: false, … } }`.
+- **An unknown `gender` is dropped, not passed through** — Prisma rejects an invalid enum member
+  with a 500, and a typo should narrow nothing rather than break the page.
+- **`onSale` is `discountPrice IS NOT NULL`**, which no column filter can express — `?discountPrice=`
+  can only ever test equality.
+
+**`categoryId` matches the category OR its children.** The taxonomy is two deep
+(Footwear → Sneakers) and products hang off the LEAF, so matching `categoryId` alone made every
+parent return nothing — which is exactly what the storefront's "shop by category" tiles link to.
+For the same reason `findFilterFacets` rolls a parent's count up from its children
+(`rollUpCategoryFacets`): a raw group-by never produces a row for "Footwear", so the panel could
+not offer it and an active-filter chip had no name to show. Summed in JS rather than SQL because
+Prisma's filtered relation count only counts the direct relation, and the taxonomy is small by
+construction.
+
+**Facet counts are disjunctive, and that is the whole point of `facetWhere`.** The number beside
+"Nike" is computed with every other filter applied but the brand filter dropped. Merged into one
+clause it would be impossible: ticking Nike would drop every other brand to 0 and the shopper could
+never tick a second one. Search is part of the base rather than a dimension — it defines the result
+set a facet is an option *within*, so it is never dropped from a count.
+
+Every option returned comes from products that pass `publicProductFilter`, so the panel can never
+offer a filter that leads to an empty page. Size counts use `distinct: ["sizeId", "productId"]` so
+a three-colour shirt counts once, not three times.
+
+**The options are derived, never hardcoded.** Sellers list whatever they like, so which brands,
+categories and sizes exist is a property of the data — a vendor opening a new category has to show
+up in the panel with no frontend change. `Size` has no ordering column, so sizes come back grouped
+by size group and then in natural order within it ("Clothing: 2XL L M S XL"); a `sortOrder` on
+`Size` is the fix if that ordering ever needs to be author-controlled.
+
+### Storefront merchandising endpoints
+
+The home page is built from public reads that already existed (`/slides`, `/products/new-arrival`,
+`?isFeatured=true`, `?sortBy=averageRating:desc`, `/vendors`, `/brands`) plus two additions:
+
+- **`GET /products/best-sellers`** — ranked by units actually sold in a rolling 90-day window
+  (`?limit=`, `?days=`). Before this, `topProducts` existed only inside **ADMIN-only**
+  `GET /orders/analytics`, so the storefront had no way to ask. Two narrowings are load-bearing:
+  cancelled parcels do not count (otherwise a seller orders their own stock and cancels it to climb
+  the rail), and the winners are **re-filtered through `publicProductFilter`** because `groupBy`
+  runs on OrderItem, which knows nothing about visibility. That second pass can return fewer rows
+  than `limit` — it is a merchandising rail, not a paginated list, and a short rail beats a leaked
+  draft.
+- **`Category.image` / `imagePublicId`** — artwork for the "shop by category" tiles, with the usual
+  Cloudinary temp-folder handshake. `resolveImageColumns` in `category.service.ts` distinguishes
+  three cases that are easy to conflate: `undefined` means "not in the request, change nothing",
+  `null` means "the admin removed it, clear both columns and destroy the asset", and an object
+  means "set it and destroy whatever it replaced".
+- **`Slide.photoPublicId`** — the same handshake for hero slides (BE-43). **Writes take
+  `photo: { url, publicId }`, not `photoUrl`**; reads still return `photoUrl` (plus
+  `photoPublicId`). An empty `publicId` means an image hosted outside Cloudinary — the seeded
+  banners are Unsplash URLs — and stores a null publicId. `PATCH /slides/:id` is validated now
+  (`slideUpdateSchema`), so only `title`, `subtitle`, `photo`, `url`, `sortOrder` and `isActive`
+  reach Prisma.
 
 ### Variants and images are editable as sub-resources
 
