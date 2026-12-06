@@ -41,6 +41,7 @@ uses `FE-nn` and the same `XR-nn` numbers.
 | ~~BE-46~~ | ~~A vendor cannot list refunds on their own purchases~~ | ✅ **FIXED** 2026-09-24 | — | refunds |
 | BE-47 | Hard-deleting an order leaves the store rating stale | P2 | S | reviews |
 | ~~BE-48~~ | ~~Product reviews are not gated on purchase, and not one per buyer~~ | ✅ **FIXED** 2026-09-24 | — | reviews |
+| ~~BE-49~~ | ~~No buyer-side summary: lifetime spend needs every order paged down~~ | ✅ **FIXED** 2026-09-24 | — | orders |
 | ~~BE-05~~ | ~~No rate limiting, helmet, body cap or request logging~~ | ✅ **FIXED** 2026-09-22 | — | security |
 | BE-06 | `globalErrorHandler` returns the thrown object to the client | P0 | S | security |
 | ~~BE-07~~ | ~~`authGuard` trusts the role in the JWT, not the DB~~ | ✅ **FIXED** 2026-09-22 | — | security |
@@ -996,6 +997,30 @@ XR-04 was fixed in the same pass: see the XR-04 section.
 FE-21. The probe order, review and address were deleted afterwards, and `ProductVariant.stock`
 and `Product.stockQuantity` were confirmed at their starting values.
 
+
+---
+
+### ~~BE-49~~ · No buyer-side summary
+**✅ FIXED 2026-09-24 · orders** (branch `BE-buyer-summary`; frontend half: **FE-22**)
+
+**Was:** the seller and the admin each had a dashboard aggregate (`/vendors/me/dashboard`,
+`/orders/analytics`), but a shopper had none. Showing a buyer their lifetime spend meant the
+client paging down every order and adding them up.
+
+**Now:** **`GET /orders/my-summary`** (any signed-in role, **scoped to the caller as a buyer**)
+returns, from six parallel queries:
+
+| Field | Meaning |
+| --- | --- |
+| `totalOrders` | orders placed |
+| `totalSpent` | `sum(Payment.amount)` over PAID / PARTIALLY_REFUNDED / REFUNDED, **minus `sum(Payment.refundAmount)`**. That is money that actually moved: an unpaid order spent nothing, and a refund still FAILED is not subtracted, because the buyer has not had it. |
+| `parcels` | `{ inProgress, delivered, canceled }`, grouped by `VendorOrder.orderStatus` |
+| `openRefunds` | `{ count, amount }` of refunds PENDING, PROCESSING or FAILED, meaning money still owed back |
+| `awaitingReview` | `{ count, products: [{ name, slug }] }`: delivered products **still on sale** (`publicProductFilter`, because `POST /reviews` requires it) that the buyer has not reviewed. The first three are returned, so the dashboard can link to each product page. |
+
+A VENDOR calling it gets their purchases, never their sales. Verified live: see FE-22 (8 of 8,
+including the seller's own summary staying at 0).
+
 ---
 
 ### ~~BE-17~~ · No health check endpoint
@@ -1902,7 +1927,7 @@ change here is always two commits on two branches._
 | `src/config/env-config.ts:32` (code fallback) | **0.08** |
 | `.env.example:40` and the live `.env` | **0.05** |
 | `frontend/.env.local` (`NEXT_PUBLIC_TAX_RATE`) | **0.05** |
-| `frontend/src/features/cart/utils/calculate-order-total.ts:26` (code fallback) | **0** |
+| ~~`frontend/src/features/cart/utils/calculate-order-total.ts:26` (code fallback)~~ | ~~**0**~~ — **no fallback since frontend FE-30**: the value is required, and a build without it fails |
 
 The running pair agrees at 0.05, so checkout is correct today. But a deploy that forgets the
 variable charges **8% server-side while the cart displays 0%** — the buyer is billed more than
@@ -2057,8 +2082,8 @@ that would become a bogus column filter.** Two caveats:
 
 ---
 
-### XR-09 · Enum drift
-**P2 · S · contract**
+### ~~XR-09~~ · Enum drift
+**✅ FIXED 2026-09-24 on both sides · contract**
 
 `prisma/schema.prisma:667-748` and `src/helpers/enum.ts:10-66` **agree on all nine mirrored
 enums**. The gaps are at the edges:
@@ -2067,13 +2092,10 @@ enums**. The gaps are at the edges:
   `EMAIL`~~ — **fixed (BE-25)**: `AuthProviderEnum` is the tenth mirror, and `/auth/oauth-login`
   now takes an explicit subset of it (`GOOGLE` only). Dropping `EMAIL` there was correct and is
   now commented as such.
-- The frontend has **two copies of `PaymentStatus`**, and one of them —
-  `frontend/src/features/orders/utils/payment-status.ts:3-8` — is **missing
-  `PARTIALLY_REFUNDED`**, so a partially-refunded order renders with *Pending* styling. *(Frontend
-  fix.)*
-- The frontend carries three phantom types with no counterpart here: `TUserStatus`,
-  `TCouponStatus`, and a pre-marketplace `TProductStatus` of `ACTIVE | INACTIVE | OUT_OF_STOCK`.
-  *(Frontend fix.)*
+- ~~The frontend's extra `PaymentStatus` copy missing `PARTIALLY_REFUNDED`, and its three phantom
+  status types~~ — **fixed on the frontend (FE-28, 2026-09-24)**. Every status union there is now
+  defined once, in `frontend/src/shared/types/status.types.ts`. A script check confirmed all six
+  match their Prisma enums exactly, so **the whole XR-09 item is closed on both sides**.
 - `EnumUserRole.SUPER_ADMIN` exists only on the frontend — deliberate; see "Verified NOT a gap".
 
 ---
@@ -2085,8 +2107,9 @@ enums**. The gaps are at the edges:
 (`env-config.ts:12`) and used only for Stripe redirect URLs (`src/helpers/stripe.ts:83-84`). The
 backend therefore **cannot be deployed without editing source**.
 
-Symmetrically, the frontend has **no `.env.example`** — only a gitignored `.env.local` — so none
-of its six required variables are documented anywhere but `CLAUDE.md`.
+~~Symmetrically, the frontend has no `.env.example`~~ — **added 2026-09-24 (frontend FE-29)**,
+with all ten variables. The frontend also validates them now (FE-30). The hardcoded CORS origin
+above is still open.
 
 **Fix:** Read the origin from `envConfig.front_end_url` (accept a comma-separated list). Add
 `frontend/.env.example`.
