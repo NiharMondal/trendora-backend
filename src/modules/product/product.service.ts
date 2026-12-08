@@ -975,6 +975,32 @@ const setPublished = async (
 	});
 };
 
+/**
+ * Admin puts a listing in (or takes it out of) the storefront home page's
+ * "Featured" rail. Its own endpoint rather than a field on the general edit:
+ * the guard is visible on the route, the body can carry nothing else, and a
+ * future cap on featured listings or an audit entry has one place to live.
+ *
+ * Any non-deleted listing may be featured — the rail reads through
+ * `publicProductFilter`, so a featured draft simply appears once it is
+ * approved and published.
+ */
+const setFeatured = async (id: string, isFeatured: boolean) => {
+	const product = await prisma.product.findFirst({
+		where: { id, isDeleted: false },
+		select: { id: true },
+	});
+
+	if (!product) {
+		throw new CustomError(404, "Product not found");
+	}
+
+	return prisma.product.update({
+		where: { id },
+		data: { isFeatured },
+	});
+};
+
 // ------------------------------------------------------------ admin moderation
 
 const approveProduct = async (id: string) => {
@@ -1152,6 +1178,7 @@ export const productServices = {
 	findMyProductById,
 	submitForReview,
 	setPublished,
+	setFeatured,
 	//
 	findAllForAdmin,
 	approveProduct,
